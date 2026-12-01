@@ -1,7 +1,7 @@
 // js/reports.js - Indicadores, reportes y gráficos
 
 import { state } from './state.js';
-import { safeParseJSON, openModal } from './utils.js';
+import { safeParseJSON, openModal, showToast } from './utils.js';
 import { isAspectoReverse, getItemMultiplier, calculateItemScore } from './evaluations.js';
 
 export function renderIndicadoresGenerales() {
@@ -1273,4 +1273,330 @@ export function renderReporteSubordinados() {
 
 export function printReporteSubordinados() {
   window.print();
+}
+
+function computeCompetencyStats(evalRows) {
+  const compWeightedSuma = {};
+  const compWeightSum = {};
+  const compUnweightedSuma = {};
+  const compCuenta = {};
+
+  evalRows.forEach(ev => {
+    try {
+      const parsed = safeParseJSON(ev.evaluacion);
+      if (!parsed) return;
+      const valor = parseFloat(parsed.valor);
+      const aspecto = state.aspectsCache.find(a => a.id === ev.item_evaluacion_id);
+      if (aspecto && aspecto.tipo === 'rango1,4' && !isNaN(valor) && valor >= 0) {
+        const claseId = ev.clase_id;
+        const weight = aspecto.ponderacion !== null && aspecto.ponderacion !== undefined ? parseFloat(aspecto.ponderacion) : 0;
+
+        if (!compWeightedSuma[claseId]) {
+          compWeightedSuma[claseId] = 0;
+          compWeightSum[claseId] = 0;
+          compUnweightedSuma[claseId] = 0;
+          compCuenta[claseId] = 0;
+        }
+
+        const isRev = isAspectoReverse(aspecto);
+        const effectiveVal = getItemMultiplier(valor, isRev);
+
+        if (weight > 0) {
+          compWeightedSuma[claseId] += effectiveVal * weight;
+          compWeightSum[claseId] += weight;
+        }
+
+        compUnweightedSuma[claseId] += effectiveVal;
+        compCuenta[claseId]++;
+      }
+    } catch (e) {}
+  });
+
+  return { compWeightedSuma, compWeightSum, compUnweightedSuma, compCuenta };
+}
+
+function getCompetencyAverage(stats, claseId) {
+  const weightedSuma = stats.compWeightedSuma[claseId] || 0;
+  const weightSum = stats.compWeightSum[claseId] || 0;
+  const unweightedSuma = stats.compUnweightedSuma[claseId] || 0;
+  const cuenta = stats.compCuenta[claseId] || 0;
+  if (cuenta === 0) return null;
+  return weightSum > 0 ? (weightedSuma / weightSum) : (unweightedSuma / cuenta);
+}
+
+export function exportReporteSubordinadosExcel() {
+  if (typeof XLSX === 'undefined') {
+    showToast('No se pudo cargar la librería de exportación a Excel. Verifique su conexión a internet.', 'error');
+    return;
+  }
+
+  const isAdmin = state.currentUser && state.currentUser.rol === 'admin';
+  const subordinados = isAdmin
+    ? state.workersCache
+    : state.workersCache.filter(w => w.supervisor_id === state.currentUser.id);
+
+  const selectedDept = document.getElementById('repFiltroDepartamento')?.value || 'todos';
+  const selectedSubId = document.getElementById('repFiltroSubordinado')?.value || 'todos';
+  const dateDesde = document.getElementById('repFiltroFechaDesde')?.value || '';
+  const dateHasta = document.getElementById('repFiltroFechaHasta')?.value || '';
+
+  let filteredSubordinados = subordinados;
+  if (selectedDept !== 'todos') {
+    filteredSubordinados = filteredSubordinados.filter(s => s.departamento === selectedDept);
+  }
+  if (selectedSubId !== 'todos') {
+    const subIdNum = parseInt(selectedSubId);
+    filteredSubordinados = filteredSubordinados.filter(s => s.id === subIdNum);
+  }
+
+  if (filteredSubordinados.length === 0) {
+    showToast('No hay trabajadores para exportar con los filtros seleccionados.', 'error');
+    return;
+  }
+
+  const escalaMap = {
+    1: '1. Nunca',
+    2: '2. Casi Nunca',
+    3: '3. Frecuentemente',
+    4: '4. Siempre'
+  };
+
+  const detailRows = [];
+  const summaryRows = [];
+  const statusCounts = {
+    'Excelente (Sobresaliente)': 0,
+    'Bueno (Cumple)': 0,
+    'Regular (Tutoría)': 0,
+    'Deficiente (Bajo)': 0,
+    'Sin Evaluaciones': 0
+  };
+  let totalTeamScore = 0;
+  const teamCompSuma = {};
+  const teamCompCuenta = {};
+
+  filteredSubordinados.forEach(s => {
+    let finalEvals = state.evaluationsCache.filter(ev => {
+      try {
+        const parsed = safeParseJSON(ev.evaluacion);
+        return parsed && parsed.trabajador_id === s.id;
+      } catch (e) {
+        return false;
+      }
+    });
+
+    if (dateDesde) finalEvals = finalEvals.filter(ev => ev.fecha >= dateDesde);
+    if (dateHasta) finalEvals = finalEvals.filter(ev => ev.fecha <= dateHasta);
+
+    const evalGroups = {};
+    finalEvals.forEach(ev => {
+      const key = ev.fecha;
+      if (!evalGroups[key]) {
+        evalGroups[key] = { fecha: ev.fecha, estado: ev.estado, rows: [] };
+      }
+      evalGroups[key].rows.push(ev);
+    });
+    const sortedDates = Object.keys(evalGroups).sort((a, b) => new Date(b) - new Date(a));
+
+    const workerStats = computeCompetencyStats(finalEvals);
+    const compScores = [];
+    const compPctsByTitle = {};
+
+    state.classesCache.forEach(c => {
+      const avg = getCompetencyAverage(workerStats, c.id);
+      if (avg !== null) {
+        compScores.push(avg);
+        compPctsByTitle[c.titulo] = Number(avg.toFixed(1));
+      } else {
+        compPctsByTitle[c.titulo] = '-';
+      }
+
+      const teamAvgVal = avg !== null ? avg : 0;
+      teamCompSuma[c.id] = (teamCompSuma[c.id] || 0) + teamAvgVal;
+      teamCompCuenta[c.id] = (teamCompCuenta[c.id] || 0) + 1;
+    });
+
+    const workerAvg = compScores.length > 0 ? compScores.reduce((sum, val) => sum + val, 0) / compScores.length : null;
+    const workerScoreOn4 = workerAvg !== null ? (workerAvg / 100) * 4 : null;
+
+    let nivelDesempeno = 'Sin Evaluaciones';
+    if (workerAvg !== null) {
+      if (workerAvg >= 90) nivelDesempeno = 'Excelente (Sobresaliente)';
+      else if (workerAvg >= 75) nivelDesempeno = 'Bueno (Cumple)';
+      else if (workerAvg >= 55) nivelDesempeno = 'Regular (Tutoría)';
+      else nivelDesempeno = 'Deficiente (Bajo)';
+
+      totalTeamScore += workerScoreOn4;
+    }
+
+    statusCounts[nivelDesempeno]++;
+
+    const workerSummaryRow = {
+      'Ficha': s.ficha || 'N/A',
+      'Nombre y Apellido': s.nombre || '',
+      'Cédula': s.cedula || '',
+      'Empresa': s.empresa || '',
+      'Cargo': s.cargo || '',
+      'Departamento': s.departamento || '',
+      'Evaluaciones': sortedDates.length,
+      'Promedio (/ 4)': workerScoreOn4 !== null ? Number(workerScoreOn4.toFixed(2)) : '-',
+      'Desempeño (%)': workerAvg !== null ? Number(workerAvg.toFixed(1)) : '-',
+      'Nivel de Desempeño': nivelDesempeno
+    };
+    state.classesCache.forEach(c => {
+      workerSummaryRow[`${c.titulo} (%)`] = compPctsByTitle[c.titulo];
+    });
+    summaryRows.push(workerSummaryRow);
+
+    sortedDates.forEach(fecha => {
+      const group = evalGroups[fecha];
+      const statusText = group.estado ? 'Cerrada' : 'Abierta';
+      const groupStats = computeCompetencyStats(group.rows);
+      const groupCompScores = [];
+      state.classesCache.forEach(c => {
+        const avg = getCompetencyAverage(groupStats, c.id);
+        if (avg !== null) groupCompScores.push(avg);
+      });
+      const groupAvg = groupCompScores.length > 0 ? groupCompScores.reduce((sum, val) => sum + val, 0) / groupCompScores.length : 0;
+      const groupScoreOn4 = (groupAvg / 100) * 4;
+
+      group.rows.forEach(row => {
+        const comp = state.classesCache.find(c => c.id === row.clase_id);
+        const compLabel = comp ? comp.titulo : 'N/A';
+        const aspect = state.aspectsCache.find(a => a.id === row.item_evaluacion_id);
+        const aspectLabel = aspect ? aspect.descripcion : 'N/A';
+        const isRev = isAspectoReverse(aspect);
+        const weight = aspect && aspect.ponderacion !== null && aspect.ponderacion !== undefined ? parseFloat(aspect.ponderacion) : 0;
+
+        let ratingVal = 'N/A';
+        let puntosObtenidos = 'N/A';
+
+        try {
+          const parsed = safeParseJSON(row.evaluacion);
+          if (parsed) {
+            const val = parsed.valor;
+            if (val === '-1' || val === -1 || val === '' || val === null || val === undefined) {
+              ratingVal = 'Sin respuesta';
+              puntosObtenidos = 'N/A';
+            } else if (aspect && aspect.tipo === 'si/no') {
+              ratingVal = String(val).toUpperCase();
+            } else if (aspect && aspect.tipo === 'rango1,4') {
+              const valNum = parseFloat(val);
+              ratingVal = escalaMap[valNum] || String(val);
+              if (!isNaN(valNum) && valNum >= 0) {
+                puntosObtenidos = Number(calculateItemScore(aspect, valNum).toFixed(2));
+              }
+            } else {
+              ratingVal = String(val);
+            }
+          }
+        } catch (e) {}
+
+        detailRows.push({
+          'Ficha': s.ficha || 'N/A',
+          'Trabajador': s.nombre || '',
+          'Cédula': s.cedula || '',
+          'Empresa': s.empresa || '',
+          'Cargo': s.cargo || '',
+          'Departamento': s.departamento || '',
+          'Fecha Evaluación': fecha,
+          'Estado': statusText,
+          'Competencia': compLabel,
+          'Aspecto Evaluado': aspectLabel,
+          'Escala Inversa': isRev ? 'Sí' : 'No',
+          'Tipo': aspect ? aspect.tipo : 'N/A',
+          'Ponderación (%)': weight,
+          'Opción Evaluada': ratingVal,
+          'Puntos Obtenidos': puntosObtenidos,
+          'Promedio Eval (/ 4)': Number(groupScoreOn4.toFixed(2)),
+          'Desempeño Eval (%)': Number(groupAvg.toFixed(1))
+        });
+      });
+    });
+  });
+
+  if (detailRows.length === 0) {
+    detailRows.push({
+      'Ficha': '',
+      'Trabajador': 'No se registran evaluaciones para los filtros seleccionados.',
+      'Cédula': '',
+      'Empresa': '',
+      'Cargo': '',
+      'Departamento': '',
+      'Fecha Evaluación': '',
+      'Estado': '',
+      'Competencia': '',
+      'Aspecto Evaluado': '',
+      'Escala Inversa': '',
+      'Tipo': '',
+      'Ponderación (%)': '',
+      'Opción Evaluada': '',
+      'Puntos Obtenidos': '',
+      'Promedio Eval (/ 4)': '',
+      'Desempeño Eval (%)': ''
+    });
+  }
+
+  const evaluadosCount = summaryRows.filter(r => r['Evaluaciones'] > 0).length;
+  const promedioEquipo = filteredSubordinados.length > 0 ? (totalTeamScore / filteredSubordinados.length) : 0;
+  const efectividadEquipo = filteredSubordinados.length > 0
+    ? Math.round(((totalTeamScore / filteredSubordinados.length) / 4) * 100)
+    : 0;
+
+  const selectedSubOption = document.getElementById('repFiltroSubordinado')?.selectedOptions?.[0]?.textContent || 'Todos';
+  const teamSheetData = [
+    ['Corporación BEL - Informe de Desempeño'],
+    ['Emitido por', state.currentUser ? state.currentUser.nombre : ''],
+    ['Fecha de Emisión', new Date().toLocaleDateString()],
+    ['Filtro Departamento', selectedDept === 'todos' ? 'Todos los departamentos' : selectedDept],
+    ['Filtro Trabajador', selectedSubId === 'todos' ? 'Todos' : selectedSubOption],
+    ['Filtro Fecha Desde', dateDesde || 'Sin límite'],
+    ['Filtro Fecha Hasta', dateHasta || 'Sin límite'],
+    [],
+    ['Indicadores Generales del Equipo', 'Valor'],
+    ['Personal Evaluado', `${evaluadosCount} / ${filteredSubordinados.length}`],
+    ['Promedio General (/ 4)', Number(promedioEquipo.toFixed(2))],
+    ['Efectividad de Equipo (%)', `${efectividadEquipo}%`],
+    [],
+    ['Distribución de Desempeño', 'Cantidad'],
+    ['Excelente (Sobresaliente)', statusCounts['Excelente (Sobresaliente)']],
+    ['Bueno (Cumple)', statusCounts['Bueno (Cumple)']],
+    ['Regular (Tutoría)', statusCounts['Regular (Tutoría)']],
+    ['Deficiente (Bajo)', statusCounts['Deficiente (Bajo)']],
+    ['Sin Evaluaciones', statusCounts['Sin Evaluaciones']],
+    [],
+    ['Promedio del Equipo por Competencia', 'Promedio (%)'],
+    ...state.classesCache.map(c => {
+      const prevSuma = teamCompSuma[c.id] || 0;
+      const prevCuenta = teamCompCuenta[c.id] || 0;
+      const prom = prevCuenta > 0 ? Number((prevSuma / prevCuenta).toFixed(1)) : 'Sin datos';
+      return [c.titulo, prom];
+    })
+  ];
+
+  const wb = XLSX.utils.book_new();
+
+  const wsDetail = XLSX.utils.json_to_sheet(detailRows);
+  wsDetail['!cols'] = [
+    { wch: 10 }, { wch: 28 }, { wch: 14 }, { wch: 18 }, { wch: 22 }, { wch: 22 },
+    { wch: 16 }, { wch: 10 }, { wch: 26 }, { wch: 48 }, { wch: 14 }, { wch: 12 },
+    { wch: 15 }, { wch: 20 }, { wch: 16 }, { wch: 18 }, { wch: 18 }
+  ];
+  XLSX.utils.book_append_sheet(wb, wsDetail, 'Detalle Evaluaciones');
+
+  const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+  wsSummary['!cols'] = [
+    { wch: 10 }, { wch: 28 }, { wch: 14 }, { wch: 18 }, { wch: 22 }, { wch: 22 },
+    { wch: 13 }, { wch: 15 }, { wch: 15 }, { wch: 25 },
+    ...state.classesCache.map(() => ({ wch: 20 }))
+  ];
+  XLSX.utils.book_append_sheet(wb, wsSummary, 'Resumen Trabajadores');
+
+  const wsTeam = XLSX.utils.aoa_to_sheet(teamSheetData);
+  wsTeam['!cols'] = [{ wch: 42 }, { wch: 30 }];
+  XLSX.utils.book_append_sheet(wb, wsTeam, 'Resumen Equipo');
+
+  const todayStr = new Date().toISOString().split('T')[0];
+  const fileName = `Informe_Subordinados_${todayStr}.xlsx`;
+  XLSX.writeFile(wb, fileName);
+  showToast('Informe exportado a Excel correctamente.');
 }

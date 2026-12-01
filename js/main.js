@@ -36,7 +36,7 @@ import {
   handleCierreSearch,
   resetCierreSearch
 } from './admin.js';
-import { showWorkerChartModal, renderReporteSubordinados, printReporteSubordinados, handleReportDeptChange, filterWorkerChartByPeriod } from './reports.js';
+import { showWorkerChartModal, renderReporteSubordinados, printReporteSubordinados, exportReporteSubordinadosExcel, handleReportDeptChange, filterWorkerChartByPeriod } from './reports.js';
 
 // Inicialización de la aplicación al cargar el DOM
 function initApp() {
@@ -125,5 +125,6 @@ window.toggleFechaEvalPublicado = toggleFechaEvalPublicado;
 window.showWorkerChartModal = showWorkerChartModal;
 window.renderReporteSubordinados = renderReporteSubordinados;
 window.printReporteSubordinados = printReporteSubordinados;
+window.exportReporteSubordinadosExcel = exportReporteSubordinadosExcel;
 window.handleReportDeptChange = handleReportDeptChange;
 window.filterWorkerChartByPeriod = filterWorkerChartByPeriod;
